@@ -41,13 +41,15 @@
 #define START_IN_RX_MODE  0
 #define TX_INTERVAL_MS    2000   // Achtung 868-MHz-Duty-Cycle (1 %): nicht zu oft senden
 
+// Funk-Nachricht (CSV, eine Zeile pro Paket, leere Felder = kein Wert):
+//   Zaehler,ms,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m,Lat,Lon,GPS_Hoehe_m,Sats,Freq_Hz
+// Die SD-Karte bekommt mehr Spalten und ~21 Zeilen/s (siehe sdlog.cpp).
+
 // ---------------------------------------------------------------------------
 // GY-BME280 / GY-BMP280 (I2C)
 //   VCC -> 3.3V, GND -> GND, SCL -> 19, SDA -> 18
-// Nachrichtenformat (CSV, eine Zeile pro Paket):
-//   Zaehler,ms_seit_start,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m
-//   Feuchte ist leer beim BMP280; "NOSENSOR" wenn nichts gefunden.
 // ---------------------------------------------------------------------------
+#define SENSOR_INTERVAL_MS 100   // Luftdruck/Temperatur 10x pro Sekunde lesen
 // Standardwert fuer den Luftdruck auf Meereshoehe (QNH / "relativer Luftdruck NHN").
 // Wird ueberschrieben, sobald die Bodenstation per Funk "QNH=<hPa>" schickt;
 // der empfangene Wert bleibt im EEPROM gespeichert.
@@ -58,3 +60,28 @@
 // Waveshare USB-TO-LoRa-HF (FW 1.2, NETID 0, ADDR 0, Stream-Modus) sendet
 // selbst 00 00 00 11 vor die Nutzdaten (per RX-Mitschnitt ermittelt).
 #define TX_HEADER_BYTES   {0x00, 0x00, 0x00, 0x11}
+
+// ---------------------------------------------------------------------------
+// GY-GPS6MV2 (u-blox NEO-6M, UART)
+//   VCC -> 3.3V (oder VIN/5V), GND -> GND
+//   GPS TX -> Pin 0 (RX1), GPS RX -> Pin 1 (TX1)
+// ---------------------------------------------------------------------------
+#define GPS_SERIAL  Serial1
+#define GPS_BAUD    9600
+
+// ---------------------------------------------------------------------------
+// ICS-43434 I2S-Mikrofon
+//   3V3 -> 3.3V, GND -> GND, BCLK -> 21, WS -> 20, DOUT -> 8, SEL -> GND
+// FFT: 44100 Hz / 2048 Punkte -> 21,5 Hz Aufloesung, ~21 Ergebnisse pro Sekunde
+// ---------------------------------------------------------------------------
+#define MIC_SAMPLE_RATE    44100
+#define MIC_FFT_SIZE       2048     // Vielfaches von 128
+#define MIC_MIN_FREQ_HZ    20.0f
+#define MIC_MAX_FREQ_HZ    8000.0f
+#define MIC_RMS_THRESHOLD  10.0f    // darunter gilt es als "still" -> keine Frequenz
+
+// ---------------------------------------------------------------------------
+// SD-Karte (eingebauter Slot des Teensy 4.1)
+// Neue Datei flug_NNN.csv pro Start, eine Zeile pro FFT-Ergebnis (~21/s)
+// ---------------------------------------------------------------------------
+#define SD_FLUSH_MS  1000   // so oft wird wirklich auf die Karte geschrieben

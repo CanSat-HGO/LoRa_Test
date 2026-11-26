@@ -2,13 +2,14 @@
 """Bodenstation: empfaengt die Sensorwerte vom Waveshare USB-TO-LoRa-HF,
 speichert sie als CSV und zeigt sie live in Diagrammen an.
 
-Erwartetes Format pro Zeile (vom Teensy):
-    Zaehler,ms_seit_start,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m
+Erwartetes Format pro Zeile (vom Teensy, leere Felder = kein Wert):
+    Zaehler,ms,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m,Lat,Lon,GPS_Hoehe_m,Sats,Freq_Hz
 
 Benutzung:
     python3 tools/ground_station.py                      # Port automatisch, Live-Plot
     python3 tools/ground_station.py -p /dev/cu.usbmodemXXXX
     python3 tools/ground_station.py --replay data/flug_2026-11-19_16-30-00.csv
+    python3 tools/ground_station.py --replay /Volumes/SD/flug_000.csv   # SD-Karte vom Teensy
     python3 tools/ground_station.py --no-plot            # nur speichern (Terminal)
     python3 tools/ground_station.py --qnh 985            # QNH an den Teensy schicken
 
@@ -31,7 +32,8 @@ import time
 import serial
 from serial.tools import list_ports
 
-FIELDS = ["empfangen", "zaehler", "ms", "temp_c", "druck_hpa", "feuchte", "hoehe_m"]
+VALUE_KEYS = ["temp_c", "druck_hpa", "feuchte", "hoehe_m", "lat", "lon", "gps_hoehe_m", "sats", "freq_hz"]
+FIELDS = ["empfangen", "zaehler", "ms"] + VALUE_KEYS
 WAVESHARE_VID = 0x1A86  # WCH CH343 auf dem Waveshare-Stick
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
 
@@ -52,27 +54,24 @@ def to_float(s):
         return math.nan
 
 
+def in_range(v, lo, hi):
+    return math.isnan(v) or lo <= v <= hi
+
+
 def parse_line(line):
-    """'12,24000,21.53,1012.84,45.2,3.4' -> dict, oder None bei ungueltiger Zeile."""
+    """'12,24000,21.53,983.84,,12.4,53.143210,8.214560,15.2,7,440.5' -> dict,
+    oder None bei ungueltiger Zeile. Das alte 6-Felder-Format wird auch akzeptiert."""
     parts = line.strip().split(",")
-    if len(parts) < 3 or not parts[0].isdigit():
+    if len(parts) not in (6, 11) or not parts[0].isdigit() or not parts[1].isdigit():
         return None
-    if parts[2] == "NOSENSOR":
-        return {"zaehler": int(parts[0]), "ms": int(parts[1]), "temp_c": math.nan,
-                "druck_hpa": math.nan, "feuchte": math.nan, "hoehe_m": math.nan, "nosensor": True}
-    if len(parts) != 6:
-        return None
-    try:
-        rec = {"zaehler": int(parts[0]), "ms": int(parts[1]),
-               "temp_c": to_float(parts[2]), "druck_hpa": to_float(parts[3]),
-               "feuchte": to_float(parts[4]), "hoehe_m": to_float(parts[5])}
-    except ValueError:
-        return None
+    parts += [""] * (11 - len(parts))
+    rec = {"zaehler": int(parts[0]), "ms": int(parts[1])}
+    rec.update({k: to_float(v) for k, v in zip(VALUE_KEYS, parts[2:])})
     # Plausibilitaetscheck gegen beschaedigte/zusammengeklebte Zeilen
-    if not (-40 <= rec["temp_c"] <= 85 and 300 <= rec["druck_hpa"] <= 1100
-            and -1000 <= rec["hoehe_m"] <= 40000):
-        return None
-    if not math.isnan(rec["feuchte"]) and not 0 <= rec["feuchte"] <= 100:
+    checks = [("temp_c", -40, 85), ("druck_hpa", 300, 1100), ("feuchte", 0, 100),
+              ("hoehe_m", -1000, 40000), ("lat", -90, 90), ("lon", -180, 180),
+              ("gps_hoehe_m", -1000, 50000), ("sats", 0, 60), ("freq_hz", 0, 30000)]
+    if not all(in_range(rec[k], lo, hi) for k, lo, hi in checks):
         return None
     return rec
 
@@ -96,7 +95,8 @@ def serial_reader(ser, out_q, stop):
 
 class Store:
     def __init__(self):
-        self.t, self.temp, self.press, self.hum, self.alt = [], [], [], [], []
+        self.t = []
+        self.v = {k: [] for k in VALUE_KEYS}
         self.received = 0
         self.lost = 0
         self.restarts = 0
@@ -104,20 +104,26 @@ class Store:
         self.t0 = None
 
     def add(self, rec, ts):
-        c = rec["zaehler"]
-        if self.last_counter is not None and c > self.last_counter + 1:
-            self.lost += c - self.last_counter - 1
-        if self.last_counter is not None and c < self.last_counter:
-            self.restarts += 1  # Teensy neu gestartet (Zaehler wieder bei 0)
-        self.last_counter = c
+        c = rec.get("zaehler")
+        if c is not None:
+            if self.last_counter is not None and c > self.last_counter + 1:
+                self.lost += c - self.last_counter - 1
+            if self.last_counter is not None and c < self.last_counter:
+                self.restarts += 1  # Teensy neu gestartet (Zaehler wieder bei 0)
+            self.last_counter = c
         self.received += 1
         if self.t0 is None:
             self.t0 = ts
         self.t.append(ts - self.t0)
-        self.temp.append(rec["temp_c"])
-        self.press.append(rec["druck_hpa"])
-        self.hum.append(rec["feuchte"])
-        self.alt.append(rec["hoehe_m"])
+        for k in VALUE_KEYS:
+            self.v[k].append(rec.get(k, math.nan))
+
+    def last(self, key):
+        """Letzter gueltiger Wert oder NaN."""
+        for x in reversed(self.v[key]):
+            if not math.isnan(x):
+                return x
+        return math.nan
 
 
 def open_csv():
@@ -132,12 +138,16 @@ def open_csv():
 
 
 def load_replay(path, store):
+    """Liest eine Bodenstations-CSV (Spalte 'empfangen') oder eine SD-Karten-CSV
+    vom Teensy (Zeitbasis 'ms', ~21 Zeilen/s)."""
     with open(path, newline="") as f:
         for row in csv.DictReader(f):
-            rec = {k: to_float(row[k]) for k in ("temp_c", "druck_hpa", "feuchte", "hoehe_m")}
-            rec["zaehler"] = int(row["zaehler"])
-            rec["ms"] = int(row["ms"])
-            ts = datetime.datetime.fromisoformat(row["empfangen"]).timestamp()
+            rec = {k: to_float(row.get(k) or "") for k in VALUE_KEYS}
+            if "empfangen" in row:
+                rec["zaehler"] = int(row["zaehler"])
+                ts = datetime.datetime.fromisoformat(row["empfangen"]).timestamp()
+            else:
+                ts = int(row["ms"]) / 1000.0
             store.add(rec, ts)
 
 
@@ -146,36 +156,43 @@ def make_plot(store, title):
 
     fig, axes = plt.subplots(4, 1, sharex=True, figsize=(10, 9))
     fig.canvas.manager.set_window_title(title)
-    specs = [("Temperatur [°C]", "temp", "tab:red"),
-             ("Luftdruck [hPa]", "press", "tab:blue"),
-             ("Höhe [m]", "alt", "tab:green"),
-             ("Luftfeuchte [%]", "hum", "tab:purple")]
+    # (Achse, Beschriftung, [(Werte-Schluessel, Farbe, Legende), ...])
+    specs = [("Temperatur [°C]", [("temp_c", "tab:red", None)]),
+             ("Luftdruck [hPa]", [("druck_hpa", "tab:blue", None)]),
+             ("Höhe [m]", [("hoehe_m", "tab:green", "Barometer"), ("gps_hoehe_m", "tab:orange", "GPS")]),
+             ("Frequenz [Hz]", [("freq_hz", "tab:purple", None)])]
     lines = []
-    for ax, (label, attr, color) in zip(axes, specs):
-        (ln,) = ax.plot([], [], color=color, marker=".", markersize=3, linewidth=1)
+    for ax, (label, series) in zip(axes, specs):
+        for key, color, legend in series:
+            (ln,) = ax.plot([], [], color=color, marker=".", markersize=3, linewidth=1, label=legend)
+            lines.append((ax, ln, key))
+        if any(lg for _, _, lg in series):
+            ax.legend(loc="upper left", fontsize=8)
         ax.set_ylabel(label)
         ax.grid(True, alpha=0.3)
         ax.ticklabel_format(axis="y", useOffset=False, style="plain")
-        lines.append((ax, ln, attr))
     axes[-1].set_xlabel("Zeit seit Aufnahmestart [s]")
     status = fig.text(0.01, 0.995, "", va="top", fontsize=9, family="monospace")
-    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+
+    def fmt(key, spec):
+        v = store.last(key)
+        return "–" if math.isnan(v) else format(v, spec)
 
     def redraw():
-        for ax, ln, attr in lines:
-            ys = getattr(store, attr)
-            ln.set_data(store.t, ys)
-            valid = [y for y in ys if not math.isnan(y)]
-            if attr == "hum" and not valid and store.t:
-                ax.set_title("kein Feuchtesensor (BMP280)", fontsize=8, loc="right", color="gray")
+        for ax, ln, key in lines:
+            ln.set_data(store.t, store.v[key])
+        for ax in axes:
             ax.relim()
             ax.autoscale_view()
-        last = ""
-        if store.t:
-            last = (f"  |  T {store.temp[-1]:.2f} °C  p {store.press[-1]:.2f} hPa  "
-                    f"h {store.alt[-1]:.1f} m")
-        status.set_text(f"Pakete: {store.received}  verloren: {store.lost}  "
-                        f"Neustarts: {store.restarts}{last}")
+        hum = store.last("feuchte")
+        hum_txt = "" if math.isnan(hum) else f"  rF {hum:.1f} %"
+        status.set_text(
+            f"Pakete: {store.received}  verloren: {store.lost}  Neustarts: {store.restarts}\n"
+            f"T {fmt('temp_c', '.2f')} °C  p {fmt('druck_hpa', '.2f')} hPa  "
+            f"h {fmt('hoehe_m', '.1f')} m{hum_txt}  |  "
+            f"GPS {fmt('lat', '.6f')}, {fmt('lon', '.6f')}  Sats {fmt('sats', '.0f')}  |  "
+            f"f {fmt('freq_hz', '.1f')} Hz")
         fig.canvas.draw_idle()
 
     return plt, fig, redraw
@@ -250,15 +267,16 @@ def main():
             now = datetime.datetime.now()
             store.add(rec, now.timestamp())
             writer.writerow([now.isoformat(timespec="milliseconds"), rec["zaehler"], rec["ms"],
-                             *("" if math.isnan(rec[k]) else rec[k]
-                               for k in ("temp_c", "druck_hpa", "feuchte", "hoehe_m"))])
+                             *("" if math.isnan(rec[k]) else rec[k] for k in VALUE_KEYS)])
             csv_file.flush()
-            if rec.get("nosensor"):
-                print(f"#{rec['zaehler']:>5}  KEIN SENSOR am Teensy", flush=True)
-            else:
-                hum = "" if math.isnan(rec["feuchte"]) else f"  {rec['feuchte']:5.1f} %"
-                print(f"#{rec['zaehler']:>5}  {rec['temp_c']:6.2f} °C  {rec['druck_hpa']:8.2f} hPa"
-                      f"  {rec['hoehe_m']:7.1f} m{hum}", flush=True)
+
+            def f(key, spec, unit):
+                v = rec[key]
+                return "    –    " if math.isnan(v) else f"{v:{spec}}{unit}"
+            gps = (f"{rec['lat']:.6f},{rec['lon']:.6f}" if not math.isnan(rec["lat"])
+                   else f"kein Fix ({rec['sats']:.0f} Sats)" if not math.isnan(rec["sats"]) else "–")
+            print(f"#{rec['zaehler']:>5}  {f('temp_c', '6.2f', ' °C')}  {f('druck_hpa', '8.2f', ' hPa')}"
+                  f"  {f('hoehe_m', '7.1f', ' m')}  GPS {gps}  {f('freq_hz', '7.1f', ' Hz')}", flush=True)
 
     try:
         if args.no_plot:
