@@ -204,6 +204,7 @@ def main():
     ap.add_argument("-b", "--baud", type=int, default=115200)
     ap.add_argument("--replay", help="gespeicherte CSV-Datei anzeigen statt live empfangen")
     ap.add_argument("--no-plot", action="store_true", help="nur speichern und im Terminal ausgeben")
+    ap.add_argument("--pong", action="store_true", help="Ping-Pong-Test: jedes Paket mit PONG beantworten")
     ap.add_argument("--qnh", type=float, help="Luftdruck auf Meereshoehe (hPa), wird an den Teensy geschickt")
     args = ap.parse_args()
 
@@ -235,7 +236,7 @@ def main():
 
     # QNH senden und wiederholen, bis der Teensy bestaetigt
     qnh = {"pending": args.qnh is not None, "tries": 0, "next": 0.0}
-    QNH_MAX_TRIES, QNH_RETRY_S = 8, 2.5
+    QNH_MAX_TRIES, QNH_RETRY_S = 8, 6.0  # SF12: ~1,2 s Sendezeit je Befehl
 
     def send_qnh():
         if not qnh["pending"] or time.time() < qnh["next"]:
@@ -264,6 +265,8 @@ def main():
                 if line:
                     print(f"[verworfen] {line}", flush=True)
                 continue
+            if args.pong:  # Ping-Pong-Test: sofort antworten, sonst schaltet der Teensy den Buzzer ein
+                ser.write(f"PONG,{rec['zaehler']}\r\n".encode())
             now = datetime.datetime.now()
             store.add(rec, now.timestamp())
             writer.writerow([now.isoformat(timespec="milliseconds"), rec["zaehler"], rec["ms"],

@@ -24,10 +24,10 @@
 // Default-Kanal 18 -> 868.0 MHz
 #define LORA_FREQ_MHZ   868.0f
 #define LORA_BW_KHZ     125.0f
-#define LORA_SF         7
+#define LORA_SF         12       // max. Reichweite (SF7 -> SF12: +12,5 dB, ~4x); Stick: AT+SF=12
 #define LORA_CR         5        // 5 = 4/5
 #define LORA_SYNC_WORD  0x12     // private LoRa (SX1262: 0x1424)
-#define LORA_POWER_DBM  14       // DE 868 MHz: max. ~14 dBm (25 mW ERP)
+#define LORA_POWER_DBM  14       // DE 868,0-868,6 MHz: max. 25 mW ERP (~14 dBm); RFM95 kann 20 dBm, das ist hier nicht erlaubt
 #define LORA_PREAMBLE   8
 
 // ---------------------------------------------------------------------------
@@ -39,7 +39,9 @@
 // Ueber den seriellen Monitor umschaltbar: 't' = TX, 'r' = RX
 // ---------------------------------------------------------------------------
 #define START_IN_RX_MODE  0
-#define TX_INTERVAL_MS    2000   // Achtung 868-MHz-Duty-Cycle (1 %): nicht zu oft senden
+#define TX_INTERVAL_MS    5000   // SF12: ein Paket (~45 Byte) dauert ~2,3 s -> muss deutlich groesser sein
+// ACHTUNG Duty-Cycle: 868,0-868,6 MHz erlaubt 1 % Sendezeit. SF12 alle 5 s sind ~45 %
+// -> nur fuer kurze Tests/Fluege. Legal waere bei SF12 ein Paket alle ~4 min.
 
 // Funk-Nachricht (CSV, eine Zeile pro Paket, leere Felder = kein Wert):
 //   Zaehler,ms,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m,Lat,Lon,GPS_Hoehe_m,Sats,Freq_Hz
@@ -85,3 +87,16 @@
 // Neue Datei flug_NNN.csv pro Start, eine Zeile pro FFT-Ergebnis (~21/s)
 // ---------------------------------------------------------------------------
 #define SD_FLUSH_MS  1000   // so oft wird wirklich auf die Karte geschrieben
+
+// ---------------------------------------------------------------------------
+// Ping-Pong-Verbindungsueberwachung
+// Jedes Datenpaket ist ein "Ping"; die Bodenstation antwortet mit "PONG,<Zaehler>".
+// Fehlt der Pong, wird der Buzzer eingeschaltet (bis wieder ein Pong ankommt).
+//   Aktiver Buzzer: + -> PIN_BUZZER, - -> GND
+//   (bei mehr als ~20 mA ueber einen Transistor schalten)
+// ---------------------------------------------------------------------------
+#define PONG_ENABLED     0      // 1 = Ping-Pong-Test an (Bodenstation mit --pong starten)
+#define PIN_BUZZER       4      // freier Pin; HIGH = Buzzer an
+#define PONG_TIMEOUT_MS  2500   // ab Sendeende auf den Pong warten (Pong selbst braucht bei SF12 ~1,2 s Sendezeit)
+#define PONG_MAX_MISSES  1      // nach so vielen fehlenden Pongs in Folge: Buzzer an
+#define PONG_BEEP_MS     40     // kurzer Quittungston bei jedem Pong (0 = aus)

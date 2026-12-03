@@ -18,6 +18,7 @@ Teensy 4.1 misst Luftdruck/Temperatur (BMP280), GPS-Position (NEO-6M) und die do
 | 2, 9, 10, 11, 12, 13 | RFM95W |
 | 8, 20, 21 (23 MCLK von der Audio-Library) | Mikrofon (I2S) |
 | 18, 19 | BMP280 (I2C) |
+| 4 | Buzzer (Ping-Pong-Alarm) |
 
 ## Verkabelung
 
@@ -95,16 +96,29 @@ Anzeigen: `.venv/bin/python tools/ground_station.py --replay /Volumes/<SD>/flug_
 
 ### Funk-Datenformat
 
-Eine CSV-Zeile pro Funkpaket (alle 2 s, leere Felder = kein Wert):
+Eine CSV-Zeile pro Funkpaket (alle 5 s, leere Felder = kein Wert):
 
 ```
 Zaehler,ms,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m,Lat,Lon,GPS_Hoehe_m,Sats,Freq_Hz
 12,24000,21.53,983.84,,12.4,53.143210,8.214560,15.2,7,440.5
 ```
 
-> **Duty-Cycle:** Ein Paket (~70 Byte) braucht bei SF7 ca. 130 ms Sendezeit. Im 868,0–868,6-MHz-Band sind
-> 1 % erlaubt → rechnerisch höchstens alle ~13 s ein Paket. `TX_INTERVAL_MS` = 2000 ist für Tests am Tisch
-> gedacht; für den Dauerbetrieb Intervall erhöhen bzw. Wettbewerbsvorgaben beachten.
+### Reichweite: SF12
+
+Eingestellt ist die **maximale Reichweite**: SF12, BW 125 kHz, CR 4/5, 14 dBm (auf beiden Seiten).
+Gegenüber SF7 sind das +12,5 dB, also etwa 4× Reichweite. Dafür braucht ein Paket (~45 Byte) **~2,3 s** Sendezeit.
+Der Teensy sendet deshalb im Hintergrund (`startTransmit` + DIO0-Interrupt), Mikrofon, SD und GPS laufen weiter.
+
+> **Duty-Cycle:** Im 868,0–868,6-MHz-Band sind 1 % Sendezeit und 25 mW ERP (~14 dBm) erlaubt.
+> SF12 alle 5 s sind **~45 %** → nur für kurze Tests und Flüge (ggf. mit Genehmigung/Wettbewerbsregeln).
+> Legal wäre bei SF12 ein Paket alle ~4 min, bei SF7 alle ~10 s (`LORA_SF`, `TX_INTERVAL_MS` in `config.h`).
+> Mehr als 14 dBm ist hier nicht erlaubt; der 20-dBm-Modus des RFM95 ist außerdem nur für 1 % Sendezeit ausgelegt.
+
+Stick passend einstellen (Bodenstation vorher beenden, `+++` schaltet in den AT-Modus **und wieder zurück**):
+`+++` → `AT+SF=12` → `AT+PWR=14` → `AT+ALLP?` (erste Zahl = SF, vierte = Leistung) → `AT+EXIT`.
+
+Weitere Reichweite bringen vor allem: beide Antennen **senkrecht** und möglichst **hoch** (Stick über USB-Verlängerung),
+und am Teensy eine richtige 868-MHz-Antenne oder 2–4 Gegengewicht-Drähte (8,2 cm) an GND.
 
 ### Höhe und QNH
 
@@ -116,6 +130,29 @@ Der QNH kommt per Funk von der Bodenstation (`--qnh`), wird im EEPROM des Teensy
 
 Rückkanal Bodenstation → Teensy: Der Teensy hört zwischen seinen Messungen zu.
 Befehl `QNH=985.00` → Antwort `ACK,QNH,985.00` (400 ms verzögert, damit der Stick wieder empfangsbereit ist).
+Bei SF12 dauert ein Befehl ~1,2 s; währenddessen kann der Stick ein Teensy-Paket verpassen. Daher wird nur alle 6 s
+wiederholt, das ACK kommt oft erst nach 2–3 Versuchen.
+
+### Ping-Pong und Buzzer (Test, standardmäßig aus)
+
+Einschalten: `PONG_ENABLED 1` in `config.h` und Bodenstation mit `--pong` starten. Im Flug aus lassen: jeder Pong
+belegt bei SF12 ~1,2 s den Kanal und kann ein Teensy-Paket überdecken.
+
+Jedes Datenpaket ist ein **Ping**. Die Bodenstation (`web_station.py` und `ground_station.py`) antwortet sofort mit
+`PONG,<Zähler>`. Kommt innerhalb von `PONG_TIMEOUT_MS` (2,5 s ab Sendeende) kein passender Pong, ist das ein
+Fehlschlag. Bei jedem Pong piept der Buzzer kurz (`PONG_BEEP_MS`).
+Nach `PONG_MAX_MISSES` Fehlschlägen in Folge (Standard 1) wird `PIN_BUZZER` (Pin 4) **HIGH** gesetzt. Er bleibt
+an, bis wieder ein Pong ankommt. Ein fehlgeschlagenes Senden zählt auch als fehlender Pong.
+
+| Buzzer (aktiv, 3,3 V) | Teensy 4.1 |
+|---|---|
+| + | 4 |
+| − | GND |
+
+Braucht der Buzzer mehr als ~20 mA, über einen Transistor schalten. Ein passiver Buzzer (ohne eigenen
+Oszillator) piept bei Gleichspannung nicht. Im seriellen Monitor erscheint `[PONG] fehlt ...` bzw.
+`[PONG] Verbindung wieder da`, die Statuszeile zeigt `Pong: … ok, … fehlen`. Im Empfangsmodus (`r`) ist die
+Überwachung aus.
 
 Der nackte RFM95W hat 2,0 mm Pad-Raster → Adapterplatine oder Drähte direkt anlöten.
 
@@ -132,7 +169,7 @@ Alle 5 s erscheint eine Statuszeile, z. B.
 `[STATUS] GPS: Fix, 7 Sats, 2026-11-26T14:03:05Z | Mic: RMS 812.3, 440.5 Hz | SD: flug_003.csv`
 
 Im seriellen Monitor umschalten:
-- `t` – Sendemodus: alle 2 s eine Messwert-Zeile (siehe Funk-Datenformat)
+- `t` – Sendemodus: alle 5 s eine Messwert-Zeile (siehe Funk-Datenformat)
 - `r` – Empfangsmodus: zeigt empfangene Pakete als Text + Hex inkl. RSSI/SNR
 
 ## Waveshare-Stick (Mac)
@@ -185,7 +222,7 @@ das Kartenpanel die Flugspur als einfache Skizze (Meter relativ zum Start), alle
 - Diagramme: Temperatur, Luftdruck, Höhe (Barometer + GPS), Frequenz; Statuszeile mit Paketzahl, verlorenen Paketen, Teensy-Neustarts, GPS-Position und Luftfeuchte (falls vorhanden).
 - `--replay` liest sowohl Bodenstations-Dateien als auch die SD-Karten-Dateien des Teensy.
 - Beschädigte Funkzeilen werden per Plausibilitätscheck verworfen; alte, im Stick gepufferte Pakete beim Start ebenfalls.
-- `--qnh` wird wiederholt (alle 2,5 s, max. 8×), bis der Teensy mit `ACK` bestätigt.
+- `--qnh` wird wiederholt (alle 6 s, max. 8×), bis der Teensy mit `ACK` bestätigt.
 - Immer nur **ein** Programm gleichzeitig am Stick-Port (sonst teilen sich die Programme die Daten).
 
 ### Roh-Monitor / AT-Befehle
@@ -205,7 +242,7 @@ Beide Seiten müssen identisch sein:
 |---|---|---|
 | Frequenz | 868.0 MHz | Kanal 18 (`AT+TXCH`/`AT+RXCH`, Frequenz = 850 + Kanal MHz) |
 | Bandbreite | 125 kHz | `AT+BW=0` (125 kHz) |
-| Spreading Factor | 7 | `AT+SF=7` |
+| Spreading Factor | 12 | `AT+SF=12` |
 | Coding Rate | 4/5 | `AT+CR=1` (4/5) |
 | Sync Word | 0x12 | funktioniert ✅ |
 | Header | `00 00 00 11` | wird vom Stick hinzugefügt/entfernt |

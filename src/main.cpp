@@ -18,6 +18,25 @@ static MicResult  lastMic{NAN, NAN, NAN};
 
 static void onDio0() { irqFlag = true; }
 
+// CrashReport vom Start, fuer den Befehl 'c'
+static char crashText[1024] = "";
+
+// Print-Ziel, das in einen festen Puffer schreibt
+class TextBuffer : public Print {
+ public:
+  TextBuffer(char *buf, size_t cap) : buf_(buf), cap_(cap) { buf_[0] = 0; }
+  size_t write(uint8_t c) override {
+    if (len_ + 1 >= cap_) return 0;
+    buf_[len_++] = (char)c;
+    buf_[len_] = 0;
+    return 1;
+  }
+ private:
+  char *buf_;
+  size_t cap_;
+  size_t len_ = 0;
+};
+
 static void printHex(const uint8_t *buf, size_t len) {
   for (size_t i = 0; i < len; i++) {
     if (buf[i] < 0x10) Serial.print('0');
@@ -53,11 +72,22 @@ static void handleSerialCommands() {
     if (c == 'r' && !rxMode) startRx();
     else if (c == 't' && rxMode) startTxMode();
     else if (c == 'l') sdPrintTail(1500);
+    else if (c == 'c') Serial.print(crashText);
   }
 }
 
-// Sendet eine Textzeile (mit Waveshare-Header) und hoert danach wieder zu.
+// Senden laeuft im Hintergrund: bei SF12 dauert ein Paket ~2,3 s. Mit
+// radio.transmit() stuende so lange alles (Mikrofon, SD, GPS). Stattdessen
+// startTransmit(); der DIO0-Interrupt meldet "fertig" -> pollTxDone().
+static bool txBusy = false;
+static uint32_t txStartedAt = 0;
+static const uint32_t TX_TIMEOUT_MS = 6000;  // Sicherheitsnetz, falls der Interrupt fehlt
+
+static void onTxDone();  // Ping-Pong: ab jetzt auf Pong warten
+
+// Startet das Senden einer Textzeile (mit Waveshare-Header).
 static bool sendLine(const char *text, size_t textLen) {
+  if (txBusy) return false;
   uint8_t pkt[sizeof(txHeader) + 128];
   if (textLen > 128) textLen = 128;
   memcpy(pkt, txHeader, sizeof(txHeader));
@@ -65,25 +95,39 @@ static bool sendLine(const char *text, size_t textLen) {
   size_t len = sizeof(txHeader) + textLen;
 
   micPause();
-  int state = radio.transmit(pkt, len);
+  irqFlag = false;
+  int state = radio.startTransmit(pkt, len);
   if (state == RADIOLIB_ERR_SPI_WRITE_FAILED) {  // sporadische SPI-Stoerung: einmal wiederholen
     Serial.println("[TX] SPI-Fehler, wiederhole...");
-    state = radio.transmit(pkt, len);
+    state = radio.startTransmit(pkt, len);
   }
   if (state == RADIOLIB_ERR_NONE) {
+    txBusy = true;
+    txStartedAt = millis();
     Serial.printf("[TX] %u Bytes: ", (unsigned)len);
     printAscii(pkt, len);
-    Serial.print("  | ");
-    printHex(pkt, len);
     Serial.println();
   } else {
     Serial.printf("[TX] Fehler %d\n", state);
+    radio.startReceive();
   }
-  // TX-Done-Interrupt verwerfen und zwischen den Messungen empfangsbereit sein
-  irqFlag = false;
-  radio.startReceive();
   micResume();
   return state == RADIOLIB_ERR_NONE;
+}
+
+// Senden fertig? Dann wieder auf Empfang (Befehle von der Bodenstation).
+static void pollTxDone() {
+  if (!txBusy) return;
+  const bool timeout = millis() - txStartedAt > TX_TIMEOUT_MS;
+  if (!irqFlag && !timeout) return;
+  irqFlag = false;
+  txBusy = false;
+  micPause();
+  radio.finishTransmit();
+  radio.startReceive();
+  micResume();
+  if (timeout) Serial.println("[TX] Zeitueberschreitung beim Senden");
+  else onTxDone();
 }
 
 // Bestaetigung wird verzoegert gesendet: der Waveshare-Stick braucht nach dem
@@ -94,14 +138,83 @@ static int pendingAckLen = 0;
 static uint32_t pendingAckAt = 0;
 
 static void sendPendingAck() {
-  if (pendingAckLen == 0 || (int32_t)(millis() - pendingAckAt) < 0) return;
+  if (pendingAckLen == 0 || txBusy || (int32_t)(millis() - pendingAckAt) < 0) return;
   sendLine(pendingAck, pendingAckLen);
   pendingAckLen = 0;
 }
 
+// ---------------------------------------------------------------------------
+// Ping-Pong: jedes Datenpaket ist ein Ping, die Bodenstation antwortet "PONG,<n>"
+// ---------------------------------------------------------------------------
+static bool     awaitingPong = false;
+static uint32_t pingId = 0;
+static uint32_t pingSentAt = 0;
+static uint32_t missedPongs = 0;
+static uint32_t pongsOk = 0;
+
+// Buzzer = Daueralarm (Pong fehlt) ODER kurzer Quittungston (Pong angekommen)
+static bool     buzzerAlarm = false;
+static uint32_t beepUntil = 0;
+
+static void updateBuzzer() {
+  const bool beep = (int32_t)(beepUntil - millis()) > 0;
+  digitalWriteFast(PIN_BUZZER, (buzzerAlarm || beep) ? HIGH : LOW);
+}
+
+static void setBuzzer(bool on) { buzzerAlarm = on; updateBuzzer(); }
+
+static void beepShort() {
+  if (PONG_BEEP_MS == 0) return;
+  beepUntil = millis() + PONG_BEEP_MS;
+  updateBuzzer();
+}
+
+static void pongMissed(const char *why) {
+  missedPongs++;
+  Serial.printf("[PONG] fehlt fuer #%lu (%s), %lu in Folge\n",
+                (unsigned long)pingId, why, (unsigned long)missedPongs);
+  if (missedPongs >= PONG_MAX_MISSES) setBuzzer(true);
+}
+
+static void pingSent(uint32_t id, bool ok) {
+  if (!PONG_ENABLED) return;
+  if (awaitingPong) { awaitingPong = false; pongMissed("kein Pong vor dem naechsten Ping"); }
+  pingId = id;
+  if (!ok) { pongMissed("Senden fehlgeschlagen"); return; }
+  awaitingPong = true;
+  pingSentAt = millis();
+}
+
+static void onTxDone() {
+  if (awaitingPong) pingSentAt = millis();  // Pong-Wartezeit erst ab Sendeende
+}
+
+static void checkPongTimeout() {
+  if (!PONG_ENABLED || txBusy) return;
+  if (awaitingPong && millis() - pingSentAt >= PONG_TIMEOUT_MS) {
+    awaitingPong = false;
+    pongMissed("Zeitueberschreitung");
+  }
+}
+
+static void onPong(uint32_t id) {
+  if (!awaitingPong || id != pingId) {
+    Serial.printf("[PONG] #%lu ignoriert (erwartet #%lu)\n", (unsigned long)id, (unsigned long)pingId);
+    return;
+  }
+  awaitingPong = false;
+  pongsOk++;
+  if (missedPongs > 0) Serial.printf("[PONG] Verbindung wieder da (#%lu)\n", (unsigned long)id);
+  missedPongs = 0;
+  setBuzzer(false);
+  beepShort();
+}
+
 // Befehle von der Bodenstation (Nutzdaten ohne Header), z.B. "QNH=985.0"
 static void handleCommand(const char *cmd) {
-  if (strncmp(cmd, "QNH=", 4) == 0) {
+  if (strncmp(cmd, "PONG,", 5) == 0) {
+    onPong(strtoul(cmd + 5, nullptr, 10));
+  } else if (strncmp(cmd, "QNH=", 4) == 0) {
     float hpa = atof(cmd + 4);
     if (hpa >= 900.0f && hpa <= 1100.0f) {
       sensorSetSeaLevel(hpa);
@@ -119,7 +232,7 @@ static void handleCommand(const char *cmd) {
 static void doTx() {
   static uint32_t lastTx = 0;
   static uint32_t counter = 0;
-  if (millis() - lastTx < TX_INTERVAL_MS) return;
+  if (txBusy || millis() - lastTx < TX_INTERVAL_MS) return;
   lastTx = millis();
 
   // Zaehler,ms,Temp,Druck,Feuchte,Hoehe,Lat,Lon,GPS_Hoehe,Sats,Freq  (leer = kein Wert)
@@ -140,15 +253,16 @@ static void doTx() {
   }
   if (!isnan(lastMic.freqHz)) snprintf(f[5], 16, "%.1f", lastMic.freqHz);
 
+  const uint32_t id = counter++;
   char text[128];
   int textLen = snprintf(text, sizeof(text), "%lu,%lu,%s,%s,%s,%s,%s,%s,%s,%u,%s\r\n",
-                         (unsigned long)counter++, (unsigned long)millis(),
+                         (unsigned long)id, (unsigned long)millis(),
                          f[0], f[1], f[2], f[3], lat, lon, f[4], gd.sats, f[5]);
-  sendLine(text, textLen);
+  pingSent(id, sendLine(text, textLen));
 }
 
 static void pollRx(bool verbose) {
-  if (!irqFlag) return;
+  if (txBusy || !irqFlag) return;
   irqFlag = false;
 
   uint8_t buf[256];
@@ -186,6 +300,16 @@ void setup() {
   Serial.begin(115200);
   while (!Serial && millis() < 3000) {}
 
+  // Ursache des letzten Absturzes/Resets merken und ausgeben
+  // (CrashReport ist nur einmal lesbar; mit 'c' spaeter erneut anzeigen)
+  if (CrashReport) {
+    TextBuffer tb(crashText, sizeof(crashText));
+    tb.print(CrashReport);
+  } else {
+    strcpy(crashText, "Kein CrashReport vom letzten Lauf\n");
+  }
+  Serial.print(crashText);
+
   // Mehrere Versuche: mit eingebundener Audio-Library schlug der erste
   // radio.begin() je nach Build sporadisch mit -16 (SPI-Schreibfehler) fehl.
   int state = RADIOLIB_ERR_UNKNOWN;
@@ -197,10 +321,20 @@ void setup() {
     delay(200);
   }
   if (state != RADIOLIB_ERR_NONE) {
-    Serial.printf("RFM95 Init fehlgeschlagen, Code %d (Verkabelung pruefen!)\n", state);
-    while (true) { delay(1000); }
+    // Nicht stumm haengen bleiben: Meldung wiederholen (falls der serielle
+    // Monitor erst spaeter geoeffnet wird) und nach 30 s neu starten.
+    for (int i = 30; i > 0; i -= 2) {
+      Serial.printf("RFM95 Init fehlgeschlagen, Code %d (Verkabelung pruefen!) - Neustart in %d s\n", state, i);
+      delay(2000);
+    }
+    Serial.flush();
+    SCB_AIRCR = 0x05FA0004;  // Software-Reset
+    while (true) {}
   }
   radio.setDio0Action(onDio0, RISING);
+
+  pinMode(PIN_BUZZER, OUTPUT);
+  setBuzzer(false);
 
   if (sensorBegin()) Serial.printf("Sensor gefunden: %s\n", sensorName());
   else Serial.println("WARNUNG: kein BME280/BMP280 gefunden (SDA 18, SCL 19, 3.3V pruefen)");
@@ -213,7 +347,7 @@ void setup() {
   Serial.printf("RFM95 bereit: %.1f MHz, BW %.0f kHz, SF%d, CR4/%d, Sync 0x%02X, %d dBm\n",
                 LORA_FREQ_MHZ, LORA_BW_KHZ, LORA_SF, LORA_CR, LORA_SYNC_WORD, LORA_POWER_DBM);
   Serial.printf("QNH fuer Hoehe: %.2f hPa\n", sensorGetSeaLevel());
-  Serial.println("Befehle: 't' = senden, 'r' = empfangen, 'l' = Ende der SD-Datei zeigen");
+  Serial.println("Befehle: 't' = senden, 'r' = empfangen, 'l' = Ende der SD-Datei zeigen, 'c' = CrashReport");
 
   if (rxMode) startRx(); else startTxMode();
 }
@@ -241,14 +375,24 @@ void loop() {
   if (millis() - lastStatus >= 5000) {  // kurzer Status im seriellen Monitor
     lastStatus = millis();
     GpsData g = gpsGet();
-    Serial.printf("[STATUS] GPS: %s, %u Sats%s | Mic: RMS %.1f, %s | SD: %s\n",
+    Serial.printf("[STATUS] GPS: %s, %u Sats%s | Mic: RMS %.1f, %s | SD: %s | Pong: %lu ok, %lu fehlen%s\n",
                   !g.present ? "keine Daten (Verkabelung?)" : (g.fix ? "Fix" : "kein Fix"),
                   g.sats, g.utc[0] ? (String(", ") + g.utc).c_str() : "",
                   lastMic.rms, isnan(lastMic.freqHz) ? "still" : (String(lastMic.freqHz, 1) + " Hz").c_str(),
-                  sdFileName());
+                  sdFileName(), (unsigned long)pongsOk, (unsigned long)missedPongs,
+                  !PONG_ENABLED ? " (Ping-Pong aus)" : buzzerAlarm ? " -> BUZZER AN" : "");
   }
 
+  pollTxDone();
   pollRx(rxMode);
+  updateBuzzer();  // Quittungston nach PONG_BEEP_MS wieder aus
   sendPendingAck();
-  if (!rxMode) doTx();
+  if (!rxMode) {
+    checkPongTimeout();
+    doTx();
+  } else {
+    awaitingPong = false;  // im reinen Empfangsmodus gibt es keine Pings
+    missedPongs = 0;
+    setBuzzer(false);
+  }
 }

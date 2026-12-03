@@ -8,6 +8,7 @@ Benutzung:
     .venv/bin/python tools/web_station.py --demo             # simulierter Flug (ohne Hardware)
     .venv/bin/python tools/web_station.py --replay data/flug_....csv --speed 5
     .venv/bin/python tools/web_station.py --lan              # auch fuer Handys im selben WLAN
+    .venv/bin/python tools/web_station.py --pong             # Ping-Pong-Test (Teensy: PONG_ENABLED 1)
 
 Dann im Browser http://localhost:8080 oeffnen. Ctrl+C beendet.
 
@@ -51,6 +52,8 @@ class Station:
         self.lost = 0
         self.rejected = 0
         self.restarts = 0
+        self.pongs = 0
+        self.pong = False                 # Ping-Pong-Test (--pong), Teensy: PONG_ENABLED 1
         self.last_counter = None
         self.started = time.time()
         self.qnh = {"state": "idle", "hpa": None, "tries": 0, "msg": ""}
@@ -112,7 +115,7 @@ class Station:
             return {
                 "mode": self.mode, "source": self.source, "connected": self.connected,
                 "received": self.received, "lost": self.lost, "rejected": self.rejected,
-                "restarts": self.restarts, "last_rx": last_t, "now": time.time(),
+                "restarts": self.restarts, "pongs": self.pongs, "last_rx": last_t, "now": time.time(),
                 "started": self.started, "qnh": dict(self.qnh),
                 "csv": os.path.basename(self.csv_path) if self.csv_path else None,
                 "can_send": self.sender is not None,
@@ -161,6 +164,16 @@ def handle_line(st, line, writer=None):
             st.rejected += 1
         st.add_log("bad", line)
         return
+    # Ping-Pong-Test (--pong): jedes Datenpaket sofort mit "PONG,<zaehler>" beantworten,
+    # sonst schaltet der Teensy seinen Buzzer ein.
+    sender = st.sender
+    if st.pong and sender is not None and rec.get("zaehler") is not None:
+        try:
+            sender(f"PONG,{rec['zaehler']}\r\n")
+            with st.lock:
+                st.pongs += 1
+        except (serial.SerialException, OSError) as e:
+            st.add_log("err", f"PONG nicht gesendet: {e}")
     ts = time.time()
     if writer:
         writer.write(rec, ts)
@@ -283,7 +296,7 @@ def run_demo(st, stop):
                                   for v in [rec["zaehler"], rec["ms"]] + [rec[k] for k in VALUE_KEYS]))
 
 
-def qnh_worker(st, hpa, stop, tries=8, every=2.5):
+def qnh_worker(st, hpa, stop, tries=8, every=6.0):  # SF12: ~1,2 s Sendezeit je Befehl
     with st.lock:
         st.qnh.update(state="sending", hpa=hpa, tries=0, msg="")
     for i in range(1, tries + 1):
@@ -428,6 +441,8 @@ def main():
     ap.add_argument("--lan", action="store_true", help="auch im lokalen Netz erreichbar machen (Handy/Tablet)")
     ap.add_argument("--demo", action="store_true", help="simulierter Flug ohne Hardware")
     ap.add_argument("--replay", help="CSV (Bodenstation oder SD-Karte) abspielen")
+    ap.add_argument("--pong", action="store_true",
+                    help="Ping-Pong-Test: jedes Paket mit PONG beantworten (Teensy: PONG_ENABLED 1)")
     ap.add_argument("--speed", type=float, default=1.0, help="Wiedergabe-Geschwindigkeit")
     args = ap.parse_args()
 
@@ -445,6 +460,7 @@ def main():
                      "oder --demo zum Ausprobieren.")
         st = Station("serial")
         st.source = port
+        st.pong = args.pong
         worker = threading.Thread(target=run_serial, args=(st, port, args.baud, stop), daemon=True)
 
     host = "0.0.0.0" if args.lan else "127.0.0.1"

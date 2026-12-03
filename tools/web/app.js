@@ -5,8 +5,8 @@ const COLORS = {
   green: "#3fb950", orange: "#f0883e", blue: "#58a6ff", red: "#f85149",
   purple: "#bc8cff", yellow: "#d29922", cyan: "#39c5cf",
 };
-const STALE_S = 6;     // ab hier gilt die Verbindung als "verzögert"
-const LOST_S = 15;     // ab hier als "verloren"
+const STALE_S = 8;     // ab hier gilt die Verbindung als "verzögert" (Teensy sendet alle 5 s)
+const LOST_S = 20;     // ab hier als "verloren"
 
 const state = {
   records: [],
