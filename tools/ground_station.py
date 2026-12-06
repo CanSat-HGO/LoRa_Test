@@ -3,7 +3,8 @@
 speichert sie als CSV und zeigt sie live in Diagrammen an.
 
 Erwartetes Format pro Zeile (vom Teensy, leere Felder = kein Wert):
-    Zaehler,ms,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m,Lat,Lon,GPS_Hoehe_m,Sats,Freq_Hz
+    Zaehler,ms,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m,Lat,Lon,GPS_Hoehe_m,Sats,Freq_Hz,
+    Heading_deg,Roll_deg,Pitch_deg,GyroX_dps,GyroY_dps,GyroZ_dps
 
 Benutzung:
     python3 tools/ground_station.py                      # Port automatisch, Live-Plot
@@ -32,7 +33,8 @@ import time
 import serial
 from serial.tools import list_ports
 
-VALUE_KEYS = ["temp_c", "druck_hpa", "feuchte", "hoehe_m", "lat", "lon", "gps_hoehe_m", "sats", "freq_hz"]
+VALUE_KEYS = ["temp_c", "druck_hpa", "feuchte", "hoehe_m", "lat", "lon", "gps_hoehe_m", "sats", "freq_hz",
+              "heading_deg", "roll_deg", "pitch_deg", "gyro_x_dps", "gyro_y_dps", "gyro_z_dps"]
 FIELDS = ["empfangen", "zaehler", "ms"] + VALUE_KEYS
 WAVESHARE_VID = 0x1A86  # WCH CH343 auf dem Waveshare-Stick
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
@@ -60,17 +62,19 @@ def in_range(v, lo, hi):
 
 def parse_line(line):
     """'12,24000,21.53,983.84,,12.4,53.143210,8.214560,15.2,7,440.5' -> dict,
-    oder None bei ungueltiger Zeile. Das alte 6-Felder-Format wird auch akzeptiert."""
+    oder None bei ungueltiger Zeile. Aeltere 6- und 11-Felder-Formate werden akzeptiert."""
     parts = line.strip().split(",")
-    if len(parts) not in (6, 11) or not parts[0].isdigit() or not parts[1].isdigit():
+    if len(parts) not in (6, 11, 17) or not parts[0].isdigit() or not parts[1].isdigit():
         return None
-    parts += [""] * (11 - len(parts))
+    parts += [""] * (17 - len(parts))
     rec = {"zaehler": int(parts[0]), "ms": int(parts[1])}
     rec.update({k: to_float(v) for k, v in zip(VALUE_KEYS, parts[2:])})
     # Plausibilitaetscheck gegen beschaedigte/zusammengeklebte Zeilen
     checks = [("temp_c", -40, 85), ("druck_hpa", 300, 1100), ("feuchte", 0, 100),
               ("hoehe_m", -1000, 40000), ("lat", -90, 90), ("lon", -180, 180),
-              ("gps_hoehe_m", -1000, 50000), ("sats", 0, 60), ("freq_hz", 0, 30000)]
+              ("gps_hoehe_m", -1000, 50000), ("sats", 0, 60), ("freq_hz", 0, 30000),
+              ("heading_deg", 0, 360), ("roll_deg", -180, 180), ("pitch_deg", -180, 180),
+              ("gyro_x_dps", -2000, 2000), ("gyro_y_dps", -2000, 2000), ("gyro_z_dps", -2000, 2000)]
     if not all(in_range(rec[k], lo, hi) for k, lo, hi in checks):
         return None
     return rec
@@ -279,7 +283,9 @@ def main():
             gps = (f"{rec['lat']:.6f},{rec['lon']:.6f}" if not math.isnan(rec["lat"])
                    else f"kein Fix ({rec['sats']:.0f} Sats)" if not math.isnan(rec["sats"]) else "–")
             print(f"#{rec['zaehler']:>5}  {f('temp_c', '6.2f', ' °C')}  {f('druck_hpa', '8.2f', ' hPa')}"
-                  f"  {f('hoehe_m', '7.1f', ' m')}  GPS {gps}  {f('freq_hz', '7.1f', ' Hz')}", flush=True)
+                  f"  {f('hoehe_m', '7.1f', ' m')}  GPS {gps}  {f('freq_hz', '7.1f', ' Hz')}"
+                  f"  IMU H/R/P {f('heading_deg', '6.1f', '°')}/{f('roll_deg', '6.1f', '°')}/{f('pitch_deg', '6.1f', '°')}"
+                  f"  Gyro {f('gyro_x_dps', '6.1f', '')}/{f('gyro_y_dps', '6.1f', '')}/{f('gyro_z_dps', '6.1f', ' °/s')}", flush=True)
 
     try:
         if args.no_plot:

@@ -2,6 +2,7 @@
 #include <RadioLib.h>
 #include "config.h"
 #include "sensor.h"
+#include "imu.h"
 #include "gps.h"
 #include "mic.h"
 #include "sdlog.h"
@@ -10,10 +11,14 @@ RFM95 radio = new Module(PIN_LORA_CS, PIN_LORA_DIO0, PIN_LORA_RST, RADIOLIB_NC);
 
 static volatile bool irqFlag = false;
 static bool rxMode = START_IN_RX_MODE;
+// Nur-Gyro-Modus: BNO055 gefunden, aber kein RFM95 -> alles andere
+// (Funk, Barometer, GPS, Mikrofon, Buzzer) wird ignoriert.
+static bool gyroOnly = false;
 static const uint8_t txHeader[] = TX_HEADER_BYTES;
 
 // Zuletzt gemessene Werte (werden in loop() aktualisiert)
 static SensorData lastSensor{false, NAN, NAN, NAN, NAN};
+static ImuData lastImu;
 static MicResult  lastMic{NAN, NAN, NAN};
 
 static void onDio0() { irqFlag = true; }
@@ -69,27 +74,28 @@ static void startTxMode() {
 static void handleSerialCommands() {
   while (Serial.available()) {
     char c = Serial.read();
-    if (c == 'r' && !rxMode) startRx();
-    else if (c == 't' && rxMode) startTxMode();
+    if (c == 'r' && !rxMode && !gyroOnly) startRx();
+    else if (c == 't' && rxMode && !gyroOnly) startTxMode();
     else if (c == 'l') sdPrintTail(1500);
     else if (c == 'c') Serial.print(crashText);
+    else if (c == 'x') imuClearCalibration();
   }
 }
 
-// Senden laeuft im Hintergrund: bei SF12 dauert ein Paket ~2,3 s. Mit
+// Senden laeuft im Hintergrund: bei SF12 dauert ein volles Paket ~4 s. Mit
 // radio.transmit() stuende so lange alles (Mikrofon, SD, GPS). Stattdessen
 // startTransmit(); der DIO0-Interrupt meldet "fertig" -> pollTxDone().
 static bool txBusy = false;
 static uint32_t txStartedAt = 0;
-static const uint32_t TX_TIMEOUT_MS = 6000;  // Sicherheitsnetz, falls der Interrupt fehlt
+static const uint32_t TX_TIMEOUT_MS = 8000;  // Sicherheitsnetz, falls der Interrupt fehlt
 
 static void onTxDone();  // Ping-Pong: ab jetzt auf Pong warten
 
 // Startet das Senden einer Textzeile (mit Waveshare-Header).
 static bool sendLine(const char *text, size_t textLen) {
   if (txBusy) return false;
-  uint8_t pkt[sizeof(txHeader) + 128];
-  if (textLen > 128) textLen = 128;
+  uint8_t pkt[sizeof(txHeader) + 160];
+  if (textLen > 160) textLen = 160;
   memcpy(pkt, txHeader, sizeof(txHeader));
   memcpy(pkt + sizeof(txHeader), text, textLen);
   size_t len = sizeof(txHeader) + textLen;
@@ -235,7 +241,8 @@ static void doTx() {
   if (txBusy || millis() - lastTx < TX_INTERVAL_MS) return;
   lastTx = millis();
 
-  // Zaehler,ms,Temp,Druck,Feuchte,Hoehe,Lat,Lon,GPS_Hoehe,Sats,Freq  (leer = kein Wert)
+  // Zaehler,ms,Temp,Druck,Feuchte,Hoehe,Lat,Lon,GPS_Hoehe,Sats,Freq,
+  // Heading,Roll,Pitch,GyroX,GyroY,GyroZ (leer = kein Wert)
   const SensorData &sd = lastSensor;
   const GpsData gd = gpsGet();
   char f[6][16] = {"", "", "", "", "", ""};
@@ -254,10 +261,22 @@ static void doTx() {
   if (!isnan(lastMic.freqHz)) snprintf(f[5], 16, "%.1f", lastMic.freqHz);
 
   const uint32_t id = counter++;
-  char text[128];
-  int textLen = snprintf(text, sizeof(text), "%lu,%lu,%s,%s,%s,%s,%s,%s,%s,%u,%s\r\n",
+  char text[160];
+  const ImuData &imu = lastImu;
+  char imuFields[6][16] = {"", "", "", "", "", ""};
+  if (imu.valid) {
+    snprintf(imuFields[0], 16, "%.1f", imu.headingDeg);
+    snprintf(imuFields[1], 16, "%.1f", imu.rollDeg);
+    snprintf(imuFields[2], 16, "%.1f", imu.pitchDeg);
+    snprintf(imuFields[3], 16, "%.2f", imu.gyroXDps);
+    snprintf(imuFields[4], 16, "%.2f", imu.gyroYDps);
+    snprintf(imuFields[5], 16, "%.2f", imu.gyroZDps);
+  }
+  int textLen = snprintf(text, sizeof(text), "%lu,%lu,%s,%s,%s,%s,%s,%s,%s,%u,%s,%s,%s,%s,%s,%s,%s\r\n",
                          (unsigned long)id, (unsigned long)millis(),
-                         f[0], f[1], f[2], f[3], lat, lon, f[4], gd.sats, f[5]);
+                         f[0], f[1], f[2], f[3], lat, lon, f[4], gd.sats, f[5],
+                         imuFields[0], imuFields[1], imuFields[2],
+                         imuFields[3], imuFields[4], imuFields[5]);
   pingSent(id, sendLine(text, textLen));
 }
 
@@ -310,6 +329,9 @@ void setup() {
   }
   Serial.print(crashText);
 
+  // BNO055 zuerst pruefen: davon haengt ab, ob ein fehlender RFM95 ein Fehler ist
+  const bool imuOk = imuBegin();
+
   // Mehrere Versuche: mit eingebundener Audio-Library schlug der erste
   // radio.begin() je nach Build sporadisch mit -16 (SPI-Schreibfehler) fehl.
   int state = RADIOLIB_ERR_UNKNOWN;
@@ -319,6 +341,16 @@ void setup() {
     if (state == RADIOLIB_ERR_NONE) break;
     Serial.printf("RFM95 Init Versuch %d fehlgeschlagen (Code %d), neuer Versuch...\n", attempt, state);
     delay(200);
+  }
+  if (state != RADIOLIB_ERR_NONE && imuOk) {
+    // Nur der Gyro ist angeschlossen: Rest des Programms ueberspringen
+    gyroOnly = true;
+    Serial.printf("INFO: kein RFM95 (Code %d), aber BNO055 gefunden -> NUR-GYRO-MODUS\n", state);
+    Serial.println("      Funk, Barometer, GPS, Mikrofon und Buzzer werden ignoriert.");
+    if (sdBegin()) Serial.printf("SD-Karte: schreibe nach %s\n", sdFileName());
+    else Serial.println("INFO: keine SD-Karte - Werte nur im seriellen Monitor");
+    Serial.println("Befehle: 'l' = Ende der SD-Datei zeigen, 'c' = CrashReport, 'x' = BNO055-Kalibrierung loeschen");
+    return;
   }
   if (state != RADIOLIB_ERR_NONE) {
     // Nicht stumm haengen bleiben: Meldung wiederholen (falls der serielle
@@ -337,7 +369,9 @@ void setup() {
   setBuzzer(false);
 
   if (sensorBegin()) Serial.printf("Sensor gefunden: %s\n", sensorName());
-  else Serial.println("WARNUNG: kein BME280/BMP280 gefunden (SDA 18, SCL 19, 3.3V pruefen)");
+  else Serial.println("INFO: kein BME280/BMP280 gefunden (wird uebersprungen)");
+  if (imuOk) Serial.println("Sensor gefunden: BNO055 (I2C)");
+  else Serial.println("INFO: kein BNO055 gefunden (wird uebersprungen)");
 
   gpsBegin();
   micBegin();
@@ -347,14 +381,49 @@ void setup() {
   Serial.printf("RFM95 bereit: %.1f MHz, BW %.0f kHz, SF%d, CR4/%d, Sync 0x%02X, %d dBm\n",
                 LORA_FREQ_MHZ, LORA_BW_KHZ, LORA_SF, LORA_CR, LORA_SYNC_WORD, LORA_POWER_DBM);
   Serial.printf("QNH fuer Hoehe: %.2f hPa\n", sensorGetSeaLevel());
-  Serial.println("Befehle: 't' = senden, 'r' = empfangen, 'l' = Ende der SD-Datei zeigen, 'c' = CrashReport");
+  Serial.println("Befehle: 't' = senden, 'r' = empfangen, 'l' = Ende der SD-Datei zeigen, 'c' = CrashReport, 'x' = BNO055-Kalibrierung loeschen");
 
   if (rxMode) startRx(); else startTxMode();
 }
 
+// Nur-Gyro-Modus: BNO055 lesen, seriell ausgeben, ggf. auf SD schreiben
+static void loopGyroOnly() {
+  static uint32_t lastRead = 0;
+  static const SensorData noSensor{false, NAN, NAN, NAN, NAN};
+  static const MicResult noMic{NAN, NAN, NAN};
+  static const GpsData noGps{};
+
+  static uint32_t lastPrint = 0;
+
+  handleSerialCommands();
+  if (millis() - lastRead < IMU_INTERVAL_MS) { sdFlushIfDue(); return; }
+  lastRead = millis();
+  lastImu = imuRead();
+  sdLog(noSensor, lastImu, noGps, noMic);  // jede Messung (100/s) auf die SD-Karte
+
+  if (millis() - lastPrint >= SENSOR_INTERVAL_MS) {  // Anzeige 10x pro Sekunde
+    lastPrint = millis();
+    uint8_t cs, cg, ca, cm;
+    imuCalibration(cs, cg, ca, cm);
+    // Acc = Beschleunigung ohne Erdanziehung (in Ruhe ~0), |a| = Gesamtbetrag mit Erdanziehung (in Ruhe ~9,81)
+    Serial.printf("[GYRO] Heading %6.1f  Roll %6.1f  Pitch %6.1f | Gyro %7.2f %7.2f %7.2f dps"
+                  " | Acc %6.2f %6.2f %6.2f m/s2, |a| %5.2f m/s2"
+                  " | Fall %5.2f m/s (max %5.2f)%s | Kal S%u G%u A%u M%u\n",
+                  lastImu.headingDeg, lastImu.rollDeg, lastImu.pitchDeg,
+                  lastImu.gyroXDps, lastImu.gyroYDps, lastImu.gyroZDps,
+                  lastImu.linXMs2, lastImu.linYMs2, lastImu.linZMs2, lastImu.accTotalMs2,
+                  lastImu.fallVelMs, lastImu.fallVelMaxMs, lastImu.atRest ? " Ruhe" : "",
+                  cs, cg, ca, cm);
+  }
+  sdFlushIfDue();
+}
+
 void loop() {
   static uint32_t lastSensorRead = 0;
+  static uint32_t lastImuRead = 0;
   static uint32_t lastStatus = 0;
+
+  if (gyroOnly) { loopGyroOnly(); return; }
 
   handleSerialCommands();
   gpsPoll();
@@ -363,12 +432,16 @@ void loop() {
     lastSensorRead = millis();
     lastSensor = sensorRead();
   }
+  if (millis() - lastImuRead >= IMU_INTERVAL_MS) {  // haeufiger, damit die Fallgeschwindigkeit genau wird
+    lastImuRead = millis();
+    lastImu = imuRead();
+  }
 
   // Jedes FFT-Ergebnis (~21/s) mit allen aktuellen Werten auf die SD-Karte
   MicResult m;
   if (micPoll(m)) {
     lastMic = m;
-    sdLog(lastSensor, gpsGet(), m);
+    sdLog(lastSensor, lastImu, gpsGet(), m);
   }
   sdFlushIfDue();
 

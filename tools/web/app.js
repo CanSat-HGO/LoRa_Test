@@ -385,6 +385,8 @@ function renderTiles() {
   const recs = state.records;
   const alt = lastValid("hoehe_m"), temp = lastValid("temp_c"), p = lastValid("druck_hpa");
   const hum = lastValid("feuchte"), freq = recs.length ? recs[recs.length - 1].freq_hz : null;
+  const heading = lastValid("heading_deg"), roll = lastValid("roll_deg"), pitch = lastValid("pitch_deg");
+  const gyroX = lastValid("gyro_x_dps"), gyroY = lastValid("gyro_y_dps"), gyroZ = lastValid("gyro_z_dps");
   const sats = lastValid("sats"), gpsAlt = lastValid("gps_hoehe_m");
   const vario = recs.length ? recs[recs.length - 1].vario : null;
 
@@ -414,6 +416,10 @@ function renderTiles() {
          hasFix ? "up" : (recs.length ? "alert" : "")),
     tile("Distanz vom Start", dist !== null ? fmtDist(dist).split(" ")[0] : "–", dist !== null ? fmtDist(dist).split(" ")[1] : "", pts.length ? `${pts.length} Positionen` : ""),
     tile("Frequenz", fmt(freq, 0), "Hz", num(freq) ? "" : "still / keine Daten"),
+    tile("BNO055 · Kurs", fmt(heading?.v, 1), "°",
+      heading ? `Roll ${fmt(roll?.v, 1)}° · Pitch ${fmt(pitch?.v, 1)}°` : "nicht angeschlossen"),
+    tile("Gyro X/Y/Z", gyroX ? fmt(gyroX.v, 1) : "–", "°/s",
+      gyroX ? `${fmt(gyroY?.v, 1)} / ${fmt(gyroZ?.v, 1)} °/s` : ""),
     tile("Empfang", quality !== null ? quality.toFixed(0) : "–", "%", `${s.received || 0} ok · ${s.lost || 0} verloren`,
          quality !== null && quality < 80 ? "alert" : ""),
   ].join("");

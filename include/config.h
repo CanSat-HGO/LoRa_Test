@@ -39,18 +39,39 @@
 // Ueber den seriellen Monitor umschaltbar: 't' = TX, 'r' = RX
 // ---------------------------------------------------------------------------
 #define START_IN_RX_MODE  0
-#define TX_INTERVAL_MS    5000   // SF12: ein Paket (~45 Byte) dauert ~2,3 s -> muss deutlich groesser sein
-// ACHTUNG Duty-Cycle: 868,0-868,6 MHz erlaubt 1 % Sendezeit. SF12 alle 5 s sind ~45 %
-// -> nur fuer kurze Tests/Fluege. Legal waere bei SF12 ein Paket alle ~4 min.
+#define TX_INTERVAL_MS    5000   // Volles Paket mit BNO055 bei SF12 dauert etwa 4 s
+// ACHTUNG Duty-Cycle: 868,0-868,6 MHz erlaubt 1 % Sendezeit. SF12 alle 5 s sind ~80 %
+// -> nur fuer kurze Tests/Fluege. Legal waere bei SF12 ein Paket etwa alle 7 min.
 
 // Funk-Nachricht (CSV, eine Zeile pro Paket, leere Felder = kein Wert):
-//   Zaehler,ms,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m,Lat,Lon,GPS_Hoehe_m,Sats,Freq_Hz
+//   Zaehler,ms,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m,Lat,Lon,GPS_Hoehe_m,Sats,Freq_Hz,
+//   Heading_deg,Roll_deg,Pitch_deg,GyroX_dps,GyroY_dps,GyroZ_dps
 // Die SD-Karte bekommt mehr Spalten und ~21 Zeilen/s (siehe sdlog.cpp).
 
 // ---------------------------------------------------------------------------
 // GY-BME280 / GY-BMP280 (I2C)
 //   VCC -> 3.3V, GND -> GND, SCL -> 19, SDA -> 18
 // ---------------------------------------------------------------------------
+// BNO055 (I2C, gemeinsam mit dem Barometer): ADR low = 0x28, high = 0x29
+// Externer 32-kHz-Quarz auf der Platine (Adafruit/GY-BNO055 haben einen) -> genauere Fusion.
+// Auf 0 setzen, falls das Modul keinen Quarz hat.
+#define BNO055_EXT_CRYSTAL  1
+// Vorzeichen fuer Roll/Pitch aus dem Quaternion (an die BNO055-Euler-Ausgabe angeglichen)
+#define IMU_ROLL_SIGN   (-1)
+#define IMU_PITCH_SIGN  (-1)
+// BNO055 wird alle IMU_INTERVAL_MS gelesen (100/s, so schnell rechnet die Sensorfusion)
+#define IMU_INTERVAL_MS  10
+// Liefert der BNO055 so lange keine gueltigen Daten, wird er neu gestartet (dauert ~1 s)
+#define IMU_RECOVER_MS   2000
+// Fallgeschwindigkeit wird auf 0 gesetzt, wenn |a| FALL_REST_MS lang hoechstens FALL_REST_ACC_TOL
+// von g abweicht (Drehung ist egal) UND die Geschwindigkeit kleiner als FALL_RESET_MAX_V ist
+// (gleichmaessiges Sinken am Fallschirm wird so nicht genullt). Nach einem Aufprall ueber
+// FALL_IMPACT_MS2 wird beim naechsten ruhigen Moment immer genullt, sonst spaetestens nach FALL_RESET_FORCE_MS.
+#define FALL_REST_ACC_TOL   0.8f    // m/s^2 (im freien Fall waeren es ~9,8)
+#define FALL_REST_MS        300
+#define FALL_RESET_MAX_V    1.0f    // m/s
+#define FALL_IMPACT_MS2     25.0f   // m/s^2 (~2,5 g; der Sensor misst bis 4 g)
+#define FALL_RESET_FORCE_MS 2000    // spaetestens dann wird genullt (Rest-Drift)
 #define SENSOR_INTERVAL_MS 100   // Luftdruck/Temperatur 10x pro Sekunde lesen
 // Standardwert fuer den Luftdruck auf Meereshoehe (QNH / "relativer Luftdruck NHN").
 // Wird ueberschrieben, sobald die Bodenstation per Funk "QNH=<hPa>" schickt;

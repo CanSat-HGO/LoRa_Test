@@ -11,7 +11,10 @@ static uint32_t rows = 0;
 static const char *HEADER =
     "ms,utc,temp_c,druck_hpa,feuchte,hoehe_m,"
     "lat,lon,gps_hoehe_m,sats,gps_kmh,"
-    "freq_hz,rms,peak";
+    "freq_hz,rms,peak,heading_deg,roll_deg,pitch_deg,"
+    "gyro_x_dps,gyro_y_dps,gyro_z_dps,qw,qx,qy,qz,"
+    "lin_ax_ms2,lin_ay_ms2,lin_az_ms2,acc_ges_ms2,"
+    "a_unten_ms2,fall_v_ms,fall_v_betrag_ms,ruhe";
 
 bool sdBegin() {
   if (!SD.begin(BUILTIN_SDCARD)) return false;
@@ -35,7 +38,7 @@ static void putF(float v, int decimals) {
   if (!isnan(v)) logFile.print(v, decimals);
 }
 
-void sdLog(const SensorData &s, const GpsData &g, const MicResult &m) {
+void sdLog(const SensorData &s, const ImuData &i, const GpsData &g, const MicResult &m) {
   if (!ok) return;
   logFile.print(millis());
   logFile.print(',');
@@ -55,6 +58,25 @@ void sdLog(const SensorData &s, const GpsData &g, const MicResult &m) {
   putF(m.freqHz, 1);
   putF(m.rms, 1);
   putF(m.peak, 0);
+  putF(i.valid ? i.headingDeg : NAN, 1);
+  putF(i.valid ? i.rollDeg : NAN, 1);
+  putF(i.valid ? i.pitchDeg : NAN, 1);
+  putF(i.valid ? i.gyroXDps : NAN, 2);
+  putF(i.valid ? i.gyroYDps : NAN, 2);
+  putF(i.valid ? i.gyroZDps : NAN, 2);
+  putF(i.valid ? i.qw : NAN, 4);
+  putF(i.valid ? i.qx : NAN, 4);
+  putF(i.valid ? i.qy : NAN, 4);
+  putF(i.valid ? i.qz : NAN, 4);
+  putF(i.valid ? i.linXMs2 : NAN, 2);
+  putF(i.valid ? i.linYMs2 : NAN, 2);
+  putF(i.valid ? i.linZMs2 : NAN, 2);
+  putF(i.valid ? i.accTotalMs2 : NAN, 2);
+  putF(i.valid ? i.accDownMs2 : NAN, 2);
+  putF(i.valid ? i.fallVelMs : NAN, 3);
+  putF(i.valid ? i.fallVelMagMs : NAN, 3);
+  logFile.print(',');
+  if (i.valid) logFile.print(i.atRest ? 1 : 0);
   logFile.println();
   rows++;
 }

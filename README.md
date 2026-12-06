@@ -1,11 +1,12 @@
 # LoRa_Test
 
-Teensy 4.1 misst Luftdruck/Temperatur (BMP280), GPS-Position (NEO-6M) und die dominante Tonfrequenz
-(ICS-43434-Mikrofon + FFT), speichert alles auf der SD-Karte und sendet die Werte per LoRa an einen
+Teensy 4.1 misst Luftdruck/Temperatur (BMP280), GPS-Position (NEO-6M), die dominante Tonfrequenz
+(ICS-43434-Mikrofon + FFT) und Orientierung/Drehrate (BNO055), speichert alles auf der SD-Karte und sendet die Werte per LoRa an einen
 **Waveshare USB-TO-LoRa-HF** am Rechner.
 
 ```
 [BMP280]--I2C--\                                  ~~~ 868 MHz ~~~> [Waveshare USB-TO-LoRa-HF] --USB--> [Mac]
+[BNO055]--I2C--+--[Teensy 4.1]--SPI--[RFM95W] ~~~/
 [NEO-6M]--UART--[Teensy 4.1]--SPI--[RFM95W] ~~~/
 [ICS-43434]-I2S-/      \--SD-Karte (flug_NNN.csv)
 ```
@@ -17,7 +18,7 @@ Teensy 4.1 misst Luftdruck/Temperatur (BMP280), GPS-Position (NEO-6M) und die do
 | 0, 1 | GPS (Serial1) |
 | 2, 9, 10, 11, 12, 13 | RFM95W |
 | 8, 20, 21 (23 MCLK von der Audio-Library) | Mikrofon (I2S) |
-| 18, 19 | BMP280 (I2C) |
+| 18, 19 | BMP280 + BNO055 (I2C, geteilter Bus) |
 | 4 | Buzzer (Ping-Pong-Alarm) |
 
 ## Verkabelung
@@ -44,6 +45,39 @@ Teensy 4.1 misst Luftdruck/Temperatur (BMP280), GPS-Position (NEO-6M) und die do
 | SDA | 18 |
 
 Adresse 0x76 oder 0x77 wird automatisch erkannt, ebenso BME280 (mit Feuchte) vs. BMP280 (ohne).
+
+### BNO055 (I2C, Orientierung und Gyroskop)
+
+Der BNO055 wird neben dem Barometer am selben I2C-Bus betrieben. Er ist optional: Ist er nicht angeschlossen,
+bleiben seine CSV-/Funkfelder leer und die Firmware laeuft weiter.
+
+| BNO055-Modul | Teensy 4.1 | Hinweis |
+|---|---|---|
+| VIN / VCC | 3.3V | I2C-Pegel des Moduls muessen 3,3 V betragen |
+| GND | GND | Gemeinsame Masse |
+| SDA | 18 (SDA0) | Gemeinsam mit BMP/BME280 |
+| SCL | 19 (SCL0) | Gemeinsam mit BMP/BME280 |
+| ADR / COM3 | GND (optional) | Low: I2C-Adresse 0x28 (Standard), High: 0x29 |
+
+Die Firmware erkennt beide Adressen. Aufgezeichnet werden Kurs, Roll/Pitch sowie Gyro X/Y/Z in Grad/s.
+Die Achsen beziehen sich auf die Orientierung des BNO055-Moduls; vor dem Flug den Sensor kalibrieren.
+
+**Nur-Gyro-Modus:** Ist nur der BNO055 angeschlossen (kein RFM95 gefunden), startet die Firmware nicht neu,
+sondern ignoriert Funk, Barometer, GPS, Mikrofon und Buzzer. Sie gibt dann 10× pro Sekunde Kurs, Roll/Pitch,
+Gyro X/Y/Z, die Beschleunigung ohne Erdanziehung (X/Y/Z) und deren Gesamtbetrag mit Erdanziehung in m/s² sowie den Kalibrierstatus (S/G/A/M, 0–3) im seriellen Monitor aus und schreibt die Werte auf die SD-Karte,
+falls eine steckt.
+
+**Fallgeschwindigkeit:** Die Firmware liest den BNO055 100× pro Sekunde und berechnet die Fallgeschwindigkeit
+(`Fall … m/s`, positiv = nach unten, `max` = Höchstwert der letzten Bewegung), auch wenn sich der Sensor in der Luft
+schnell dreht. Dafür wird die Beschleunigung ohne Erdanziehung auf die Richtung „unten“ projiziert, die die
+BNO055-Sensorfusion über das Gyroskop mitführt, und über die Zeit aufaddiert. Im Test (Drehung mit 500–1000 °/s, Fall
+aufs Kissen) ergab das sauber ≈ 9,8 m/s² im freien Fall. Zum Vergleich steht auf der SD-Karte `fall_v_betrag_ms`
+(a_unten = g − |a|, braucht keine Lage, versagt aber bei schneller Drehung, weil der Sensor Fliehkraft mitmisst).
+Auf 0 gesetzt (`Ruhe`) wird, wenn |a| 0,3 s lang bei g liegt – egal ob der Sensor liegt, gehalten wird oder sich
+dreht – und die Geschwindigkeit ohnehin klein ist (< 1 m/s); nach einem harten Aufprall (> 2,5 g) oder spätestens
+nach 2 s bei g immer. Integrierte Werte driften, gedacht für Fallversuche von einigen Sekunden. Im Nur-Gyro-Modus
+landet jede Messung (100/s) auf der SD-Karte (`a_unten_ms2`, `fall_v_ms`, `fall_v_betrag_ms`, `ruhe`). Schwellen in
+`config.h` (`FALL_…`).
 
 ### GY-GPS6MV2 (u-blox NEO-6M, UART 9600 Baud)
 
@@ -86,11 +120,11 @@ Eingebauter Slot des Teensy 4.1 (FAT32). Pro Start eine neue Datei `flug_000.csv
 mit **einer Zeile pro FFT-Ergebnis (~21/s)** und allen aktuellen Werten:
 
 ```
-ms,utc,temp_c,druck_hpa,feuchte,hoehe_m,lat,lon,gps_hoehe_m,sats,gps_kmh,freq_hz,rms,peak
-24046,2026-11-26T14:03:05Z,21.53,983.84,,12.4,53.143210,8.214560,15.2,7,0.4,440.5,812.3,51230
+ms,utc,temp_c,druck_hpa,feuchte,hoehe_m,lat,lon,gps_hoehe_m,sats,gps_kmh,freq_hz,rms,peak,heading_deg,roll_deg,pitch_deg,gyro_x_dps,gyro_y_dps,gyro_z_dps,qw,qx,qy,qz,lin_ax_ms2,lin_ay_ms2,lin_az_ms2,acc_ges_ms2,a_unten_ms2,fall_v_ms,fall_v_betrag_ms,ruhe
+24046,2026-11-26T14:03:05Z,21.53,983.84,,12.4,53.143210,8.214560,15.2,7,0.4,440.5,812.3,51230,120.0,1.2,-2.4,0.01,-0.05,0.10
 ```
 
-Leere Felder = kein Wert (kein GPS-Fix, kein Feuchtesensor, zu leise). Es wird jede Sekunde auf die Karte
+Leere Felder = kein Wert (Sensor nicht angeschlossen, kein GPS-Fix oder zu leise). Es wird jede Sekunde auf die Karte
 geschrieben (`SD_FLUSH_MS`), bei Stromausfall geht also höchstens ~1 s verloren.
 Anzeigen: `.venv/bin/python tools/ground_station.py --replay /Volumes/<SD>/flug_000.csv`
 
@@ -99,19 +133,21 @@ Anzeigen: `.venv/bin/python tools/ground_station.py --replay /Volumes/<SD>/flug_
 Eine CSV-Zeile pro Funkpaket (alle 5 s, leere Felder = kein Wert):
 
 ```
-Zaehler,ms,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m,Lat,Lon,GPS_Hoehe_m,Sats,Freq_Hz
-12,24000,21.53,983.84,,12.4,53.143210,8.214560,15.2,7,440.5
+Zaehler,ms,Temp_C,Druck_hPa,Feuchte_%,Hoehe_m,Lat,Lon,GPS_Hoehe_m,Sats,Freq_Hz,Heading_deg,Roll_deg,Pitch_deg,GyroX_dps,GyroY_dps,GyroZ_dps
+12,24000,21.53,983.84,,12.4,53.143210,8.214560,15.2,7,440.5,120.0,1.2,-2.4,0.01,-0.05,0.10
 ```
 
 ### Reichweite: SF12
 
 Eingestellt ist die **maximale Reichweite**: SF12, BW 125 kHz, CR 4/5, 14 dBm (auf beiden Seiten).
-Gegenüber SF7 sind das +12,5 dB, also etwa 4× Reichweite. Dafür braucht ein Paket (~45 Byte) **~2,3 s** Sendezeit.
+Gegenüber SF7 sind das +12,5 dB, also etwa 4× Reichweite. Ein volles Paket mit BNO055-Werten (rund 100 Byte)
+braucht **etwa 4 s** Sendezeit.
 Der Teensy sendet deshalb im Hintergrund (`startTransmit` + DIO0-Interrupt), Mikrofon, SD und GPS laufen weiter.
 
 > **Duty-Cycle:** Im 868,0–868,6-MHz-Band sind 1 % Sendezeit und 25 mW ERP (~14 dBm) erlaubt.
-> SF12 alle 5 s sind **~45 %** → nur für kurze Tests und Flüge (ggf. mit Genehmigung/Wettbewerbsregeln).
-> Legal wäre bei SF12 ein Paket alle ~4 min, bei SF7 alle ~10 s (`LORA_SF`, `TX_INTERVAL_MS` in `config.h`).
+> SF12 alle 5 s sind mit den BNO055-Werten **bis etwa 80 %** → nur für kurze Tests und Flüge
+> (ggf. mit Genehmigung/Wettbewerbsregeln). Legal wäre bei SF12 ein Paket etwa alle 7 min
+> (`LORA_SF`, `TX_INTERVAL_MS` in `config.h`).
 > Mehr als 14 dBm ist hier nicht erlaubt; der 20-dBm-Modus des RFM95 ist außerdem nur für 1 % Sendezeit ausgelegt.
 
 Stick passend einstellen (Bodenstation vorher beenden, `+++` schaltet in den AT-Modus **und wieder zurück**):
@@ -218,8 +254,9 @@ das Kartenpanel die Flugspur als einfache Skizze (Meter relativ zum Start), alle
 .venv/bin/python tools/ground_station.py --replay data/flug_2026-11-19_16-25-08.csv
 ```
 
-- Speichert jede Messung als `data/flug_<datum>_<uhrzeit>.csv` (Spalten: `empfangen,zaehler,ms,temp_c,druck_hpa,feuchte,hoehe_m,lat,lon,gps_hoehe_m,sats,freq_hz`).
-- Diagramme: Temperatur, Luftdruck, Höhe (Barometer + GPS), Frequenz; Statuszeile mit Paketzahl, verlorenen Paketen, Teensy-Neustarts, GPS-Position und Luftfeuchte (falls vorhanden).
+- Speichert jede Messung als `data/flug_<datum>_<uhrzeit>.csv` (Spalten: `empfangen,zaehler,ms,temp_c,druck_hpa,feuchte,hoehe_m,lat,lon,gps_hoehe_m,sats,freq_hz,heading_deg,roll_deg,pitch_deg,gyro_x_dps,gyro_y_dps,gyro_z_dps`).
+- Diagramme: Temperatur, Luftdruck, Höhe (Barometer + GPS), Frequenz; Kennzahlen zeigen zusaetzlich BNO055-Kurs, Roll/Pitch und Gyro X/Y/Z (falls angeschlossen).
+- Neue Funk-CSV-Dateien enthalten zusaetzlich `heading_deg,roll_deg,pitch_deg,gyro_x_dps,gyro_y_dps,gyro_z_dps`; aeltere Funkformate bleiben lesbar.
 - `--replay` liest sowohl Bodenstations-Dateien als auch die SD-Karten-Dateien des Teensy.
 - Beschädigte Funkzeilen werden per Plausibilitätscheck verworfen; alte, im Stick gepufferte Pakete beim Start ebenfalls.
 - `--qnh` wird wiederholt (alle 6 s, max. 8×), bis der Teensy mit `ACK` bestätigt.
